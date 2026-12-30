@@ -41,9 +41,8 @@ Working on branch `linux-port`.
   cloudflared-ubuntu-vm.service. Cleanest prod path = add a second ingress hostname for :18900.
 - 2026-12-30 00:18Z (hermes) `rm -rf ~/Projects/agy-port-test` (smoke-test artifact dir) was
   BLOCKED by approval gate (user away) — dir still exists; delete when Josh confirms.
-- Gateway now runs under systemd user service agy-gemini-mcp.service (enabled, will survive
-  session end; needs `loginctl enable-linger josh` to also survive reboots-without-login —
-  Josh's call, not done).
+- Gateway now runs under systemd user service agy-gemini-mcp.service (enabled; linger already
+  on for josh, so it survives reboots without login).
 - Smoke-test conversations left in agy history: port-test, linux-port-smoke, proj-path-test.
 
 - 2026-12-29 23:36Z (hermes) Clarify timed out; chose Linux-port default since this VM has
