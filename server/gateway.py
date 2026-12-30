@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -19,11 +20,27 @@ from pydantic import BaseModel
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-ANTIGRAVITY_HOME = Path(os.path.expandvars(r"%USERPROFILE%\.gemini\antigravity"))
+# Linux port: on Windows the Antigravity *IDE* daemon provides hub_*.json files and
+# agentapi.bat; on Linux/macOS the shared CLI server (`agy server start`, started by
+# this gateway on demand) plays that role via daemon/cli-server.json, and the
+# agentapi wrapper in bin/ is invoked directly.
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    ANTIGRAVITY_HOME = Path(os.path.expandvars(r"%USERPROFILE%\.gemini\antigravity"))
+else:
+    ANTIGRAVITY_HOME = Path(os.path.expanduser("~/.gemini/antigravity-cli"))
 DAEMON_DIR = ANTIGRAVITY_HOME / "daemon"
 BRAIN_DIR = ANTIGRAVITY_HOME / "brain"
 CONVERSATIONS_DIR = ANTIGRAVITY_HOME / "conversations"
-AGENTAPI_BAT = ANTIGRAVITY_HOME / "bin" / "agentapi.bat"
+AGENTAPI_BIN = ANTIGRAVITY_HOME / "bin" / ("agentapi.bat" if IS_WINDOWS else "agentapi")
+CLI_SERVER_JSON = DAEMON_DIR / "cli-server.json"
+
+
+def _default_workspace_root() -> str:
+    if IS_WINDOWS:
+        return r"D:\YourWorkspace"
+    return str(Path.home())
 
 
 def load_config() -> Dict[str, Any]:
@@ -73,26 +90,92 @@ def verify_token(
         raise HTTPException(status_code=401, detail="访问密码错误")
 
 
+def _probe_hub(data: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
+    """Health-check a hub record (Windows IDE hub_*.json or Linux cli-server.json).
+
+    Windows hubs use `httpPort`; the Linux shared CLI server uses `port`.
+    Returns a normalized record (with `httpPort` + `_hubFile`) or None."""
+    port = data.get("httpPort") or data.get("port")
+    if not port:
+        return None
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/healthz", method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                data["httpPort"] = port
+                data.setdefault("lsVersion", data.get("version", "unknown"))
+                data["_hubFile"] = name
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _read_cli_server_json() -> Dict[str, Any]:
+    try:
+        with open(CLI_SERVER_JSON, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_LAST_SERVER_AUTOSTART = 0.0
+
+
+def _ensure_shared_cli_server() -> bool:
+    """Linux/macOS: make sure the shared CLI server (`agy server`) is running.
+
+    It is the equivalent of the always-open Antigravity IDE on Windows: it hosts
+    the language server that agentapi and the LS-RPC calls talk to. Started at
+    most once per 60s; returns True when a healthy server is available."""
+    global _LAST_SERVER_AUTOSTART
+    if CLI_SERVER_JSON.exists() and _probe_hub(_read_cli_server_json(), "cli-server.json"):
+        return True
+    now = time.time()
+    if now - _LAST_SERVER_AUTOSTART < 60:
+        return False
+    _LAST_SERVER_AUTOSTART = now
+    agy = shutil.which("agy")
+    if not agy:
+        return False
+    try:
+        subprocess.run([agy, "server", "start"], capture_output=True, text=True, timeout=45)
+    except Exception:
+        return False
+    for _ in range(8):
+        time.sleep(1.0)
+        if CLI_SERVER_JSON.exists() and _probe_hub(_read_cli_server_json(), "cli-server.json"):
+            return True
+    return False
+
+
 def get_all_active_hubs() -> List[Dict[str, Any]]:
-    hub_files = sorted(
-        DAEMON_DIR.glob("hub_*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
     active: List[Dict[str, Any]] = []
+    hub_files = (
+        sorted(DAEMON_DIR.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if DAEMON_DIR.exists()
+        else []
+    )
     for hf in hub_files:
         try:
             with open(hf, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            port = data.get("httpPort")
-            if port:
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/healthz", method="GET")
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    if resp.status == 200:
-                        data["_hubFile"] = hf.name
-                        active.append(data)
+            probed = _probe_hub(data, hf.name)
+            if probed:
+                active.append(probed)
         except Exception:
             continue
+    if not IS_WINDOWS:
+        # Linux/macOS: the shared CLI server stands in for the Windows IDE hub
+        if CLI_SERVER_JSON.exists():
+            probed = _probe_hub(_read_cli_server_json(), "cli-server.json")
+            if probed:
+                active.append(probed)
+        if not active and _ensure_shared_cli_server():
+            probed = _probe_hub(_read_cli_server_json(), "cli-server.json")
+            if probed:
+                active.append(probed)
     return active
 
 
@@ -156,8 +239,17 @@ def find_hub_for_project(project_path: Optional[str]) -> Optional[Dict[str, Any]
 
 
 def run_agentapi(args: List[str], cwd: Optional[str] = None, hub: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    if not AGENTAPI_BAT.exists():
-        raise HTTPException(status_code=500, detail=f"未找到 agentapi.bat: {AGENTAPI_BAT}")
+    agy_fallback = shutil.which("agy")
+    if AGENTAPI_BIN.exists():
+        if IS_WINDOWS:
+            # Windows cmd /c 传参遇到换行符会截断，agentapi.bat 由 cmd 包装
+            cmd = ["cmd", "/c", str(AGENTAPI_BIN)] + args
+        else:
+            cmd = [str(AGENTAPI_BIN)] + args
+    elif agy_fallback:
+        cmd = [agy_fallback, "agentapi"] + args
+    else:
+        raise HTTPException(status_code=500, detail=f"未找到 agentapi: {AGENTAPI_BIN}")
     work_dir = cwd if cwd and os.path.isdir(cwd) else str(BASE_DIR)
     env = os.environ.copy()
     try:
@@ -168,7 +260,7 @@ def run_agentapi(args: List[str], cwd: Optional[str] = None, hub: Optional[Dict[
     except HTTPException:
         pass
     proc = subprocess.run(
-        ["cmd", "/c", str(AGENTAPI_BAT)] + args,
+        cmd,
         cwd=work_dir,
         env=env,
         capture_output=True,
@@ -371,7 +463,7 @@ def create_project(req: CreateProjectReq, _: None = Depends(verify_token)):
         raise HTTPException(status_code=400, detail="项目名称不合法")
     cfg = load_config()
     roots = cfg.get("workspace_roots", [])
-    root = req.root_path or (roots[0] if roots else r"D:\YourWorkspace")
+    root = req.root_path or (roots[0] if roots else _default_workspace_root())
     target = Path(root) / name
     target.mkdir(parents=True, exist_ok=True)
     return {"ok": True, "name": name, "path": str(target.resolve())}
@@ -462,7 +554,15 @@ def create_conversation(req: CreateConversationReq, _: None = Depends(verify_tok
 
     args = ["new-conversation"]
     if req.model:
-        args.append(f"--model={req.model}")
+        model = req.model.strip()
+        if not IS_WINDOWS:
+            # Linux agentapi accepts flash_lite|flash|pro|model_id; map the MCP
+            # tier names from the tool schema (Windows IDE keeps native handling)
+            tier_map = {"fast": "flash", "strong": "pro", "default": ""}
+            if model.lower() in tier_map:
+                model = tier_map[model.lower()]
+        if model:
+            args.append(f"--model={model}")
     if req.title:
         args.append(f"--title={req.title}")
     args.append(prompt)
@@ -693,7 +793,7 @@ async def upload_file(
     if target_dir and os.path.isdir(target_dir):
         upload_dir = Path(target_dir)
     else:
-        base = Path(project_path) if project_path and os.path.isdir(project_path) else Path(roots[0] if roots else r"D:\YourWorkspace")
+        base = Path(project_path) if project_path and os.path.isdir(project_path) else Path(roots[0] if roots else _default_workspace_root())
         upload_dir = base / "_mobile_uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -724,20 +824,31 @@ async def upload_file(
 def list_drives(_: None = Depends(verify_token)):
     shortcuts: List[Dict[str, str]] = []
     user_home = Path(os.path.expanduser("~"))
-    for label, p in [
-        ("🖥 云电脑桌面", user_home / "Desktop"),
-        ("📥 下载目录", user_home / "Downloads"),
-        ("📄 文档目录", user_home / "Documents"),
-        ("📁 Workspace", Path(r"D:\YourWorkspace")),
-    ]:
+    if IS_WINDOWS:
+        entries = [
+            ("🖥 云电脑桌面", user_home / "Desktop"),
+            ("📥 下载目录", user_home / "Downloads"),
+            ("📄 文档目录", user_home / "Documents"),
+            ("📁 Workspace", Path(r"D:\YourWorkspace")),
+        ]
+    else:
+        entries = [
+            ("🏠 Home", user_home),
+            ("🖥 Desktop", user_home / "Desktop"),
+            ("📥 Downloads", user_home / "Downloads"),
+            ("📄 Documents", user_home / "Documents"),
+            ("📁 Projects", user_home / "Projects"),
+        ]
+    for label, p in entries:
         if p.exists() and p.is_dir():
             shortcuts.append({"name": label, "path": str(p.resolve())})
 
-    import string
-    for letter in string.ascii_uppercase:
-        drive = f"{letter}:\\"
-        if os.path.exists(drive):
-            shortcuts.append({"name": f"💾 本地磁盘 ({letter}:)", "path": drive})
+    if IS_WINDOWS:
+        import string
+        for letter in string.ascii_uppercase:
+            drive = f"{letter}:\\"
+            if os.path.exists(drive):
+                shortcuts.append({"name": f"💾 本地磁盘 ({letter}:)", "path": drive})
 
     return {"shortcuts": shortcuts}
 
