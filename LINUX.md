@@ -37,11 +37,18 @@ for the public HTTPS endpoint.
 
 ```bash
 cd server
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-python3 ../scripts/make_config.py        # writes config.json with a random auth_token
-.venv/bin/python gateway.py              # binds 127.0.0.1:18900
+uv venv .venv --python 3.14          # or any real python3; see note below
+uv pip install -r requirements.txt --python .venv/bin/python
+python3 ../scripts/make_config.py    # writes config.json with a random auth_token
+.venv/bin/python gateway.py          # binds 127.0.0.1:18900
 ```
+
+> **venv note:** on machines where `python3` on PATH is a wrapper that injects
+> site-packages from an active agent environment (e.g. Hermes's tool python),
+> `python3 -m venv` produces a venv that only works inside that wrapper's
+> environment — it will fail under systemd with `ModuleNotFoundError`. Prefer
+> `uv venv`, or create the venv from a standalone interpreter binary and verify
+> with `env -i .venv/bin/python -c "import uvicorn"`.
 
 The gateway auto-starts the shared CLI server (`agy server start`) when it is
 not running, so no separate step is needed.

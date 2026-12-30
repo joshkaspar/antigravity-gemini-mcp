@@ -26,7 +26,11 @@ Working on branch `linux-port`.
   tunnel (flaky, ephemeral). NOT touched: his live tunnel is his network config and he is away.
 - [x] 2026-12-30 00:30Z (hermes) LINUX.md written (port rationale, setup, systemd unit, limits);
   scripts/: make_config.py, smoke_test.py, mcp_oauth_test.py
-- [ ] ▶ Handoff to Josh: pick exposure option, restart/enable services, add Gemini connector
+- [x] 2026-12-30 00:40Z (hermes) systemd user service agy-gemini-mcp.service installed + enabled;
+  venv rebuilt with `uv` after discovering hermes-wrapper python3 makes non-isolated venvs
+  (failed under systemd with ModuleNotFoundError; `env -i` import check now passes);
+  both test suites re-run green against the service (9/9 + ALL PASS)
+- [ ] ▶ Handoff to Josh: pick exposure option, add Gemini connector
   (gemini.google.com → Settings → Connected Apps → add https://<host>/mcp, authorize with
   server/config.json auth_token)
 
@@ -37,8 +41,9 @@ Working on branch `linux-port`.
   cloudflared-ubuntu-vm.service. Cleanest prod path = add a second ingress hostname for :18900.
 - 2026-12-30 00:18Z (hermes) `rm -rf ~/Projects/agy-port-test` (smoke-test artifact dir) was
   BLOCKED by approval gate (user away) — dir still exists; delete when Josh confirms.
-- Gateway left RUNNING as background proc proc_2387feb7755b (pid 471465, port 18900). Dies with
-  session release unless moved to the systemd user service from LINUX.md.
+- Gateway now runs under systemd user service agy-gemini-mcp.service (enabled, will survive
+  session end; needs `loginctl enable-linger josh` to also survive reboots-without-login —
+  Josh's call, not done).
 - Smoke-test conversations left in agy history: port-test, linux-port-smoke, proj-path-test.
 
 - 2026-12-29 23:36Z (hermes) Clarify timed out; chose Linux-port default since this VM has
